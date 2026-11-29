@@ -1,27 +1,86 @@
 # Board: Generic ESP32 Board (Generic)
-# Device: Meek Zigbee (derived from Meek MT3)
+# Device: Meek Zigbee (adapted to the workings of Meek MT3)
 #
-# CHANGES vs. previous version (MQTT discovery / Home Assistant visibility):
-#   1. Removed the native "api:" block (HA is connected via MQTT only) -> frees heap.
-#   2. mqtt: discovery options set explicitly (retained discovery, HA prefix,
-#      birth/will messages) so HA always gets and re-gets the config topics.
-#   3. apply_mqtt_settings waits 5 s before enabling MQTT, so the boot load settles
-#      before the discovery burst of ~70 entities.
-#   4. The Zigbee TCP client is parked at boot and started when MQTT connects:
-#      mqtt on_connect presses the "Zigbee Connect" button (every time MQTT
-#      (re)connects). A 30 s fallback starts it anyway if MQTT never connects.
+# CHANGES vs. the previous Meek Zigbee version (taken over from Meek MT3):
+#   1. MQTT CA certificate lives in ONE place (the mqtt_ca_cert substitution),
+#      used by `mqtt: certificate_authority` and by apply_mqtt_settings.
+#   2. Melodies: "Play Selected Melody" uses one lookup table (same 16 tunes as the
+#      MT3) instead of 16 if-blocks. RTTTL Melody text behaves like the MT3 (a blank
+#      melody is stored as a single space, so Home Assistant never shows "unknown").
+#   3. LED Effect select: same effect list and the same effect-name mapping as the MT3.
+#      The "LED Strip" light stays exposed to Home Assistant (light.meek_zigbee_led_strip).
+#   4. Home Assistant exposure like the MT3: MQTT settings, Save and Reboot,
+#      Reset WiFi Settings and Reset Settings are hidden from Home Assistant
+#      (discovery: false) but still available in the web UI.
+#   5. Event-driven instead of polled: MQTT Status, Device ID, ESPHome Version,
+#      Firmware Build Date, WiFi Reset Status and the IP addresses are published at
+#      boot / on connect, not every few seconds. WiFi % follows WiFi dBm, and noisy
+#      sensors have delta filters.
+#   6. mqtt: idf_send_async and keepalive added (as on the MT3).
+#   7. IPv6 removed (enable_ipv6, the IPv6 text sensor and its update).
+#   8. New switch "Zigbee2MQTT": a heartbeat that sends ON every 3 s while connected
+#      to the broker mqtt.meek-io.com, otherwise it is OFF.
+#   Kept from the previous Zigbee version: UART/TCP bridge, Zigbee modes, status LEDs
+#   (red boot sequence, white when MQTT is connected), birth/will messages, 5 s MQTT
+#   start delay and the "park Zigbee until MQTT connects" logic.
+#
+# CHANGES in this version (serial link stability):
+#   9.  uart_tcp_client stall_timeout raised from 600s to 24h. A quiet Zigbee network
+#       (no serial traffic for 10 minutes) no longer makes the ESP32 close the socket.
+#   10. New global zigbee_started + new script zigbee_autostart. The saved Zigbee mode
+#       is started only ONCE per boot. MQTT (re)connects no longer press
+#       "Zigbee Connect", so they no longer call disconnect_() on a healthy link.
+#   11. zigbee_apply_mode_boot (30 s fallback) now calls zigbee_autostart.
+#   12. AP password fixed (a markdown link had been pasted into it).
+#   The manual "Zigbee Connect" button still forces a reconnect on purpose.
 
 substitutions:
   # Default TCP server and port. Both can be changed at runtime from the web UI
   # ("Zigbee Server" / "Zigbee Port"); these are only the factory defaults.
   zigbee_host: zigbee.meek-io.com
-  zigbee_port: "6638"
+  zigbee_port: "1883"
   # UART speed to the E72-2G4M20S1E (must match the coordinator firmware)
   zigbee_baud: "115200"
   # Default listening port in Zigbee Server mode. In use at power-up until the saved
   # mode is applied, and the fallback if "Zigbee Port" is invalid. At runtime the
   # server listens on the port entered in "Zigbee Port".
   zigbee_server_port: "8888"
+  # MQTT CA certificate: used by `mqtt: certificate_authority` below and by the
+  # apply_mqtt_settings script (via a C++ raw string literal).
+  mqtt_ca_cert: |
+    -----BEGIN CERTIFICATE-----
+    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
+    63nY
+    -----END CERTIFICATE-----
 
 external_components:
   # Patched MQTT component from /config/components/mqtt
@@ -51,9 +110,10 @@ wifi:
       - script.execute: apply_zigbee_settings
       - script.execute: zigbee_apply_mode_boot
       - script.execute: apply_mqtt_settings
+      - component.update: ip_ipv4
   ap:
-    ssid: Meek Zigbee Fallback Hotspot
-    password: "[www.meek-io.com](https://www.meek-io.com)"
+    ssid: Meek_Zigbee
+    password: www.meek-io.com
 captive_portal:
 
 esphome:
@@ -62,28 +122,46 @@ esphome:
   name_add_mac_suffix: false
 
   on_boot:
-    priority: 700
-    then:
-      # NEW: park the Zigbee TCP client until MQTT connects (mqtt on_connect presses
-      # Zigbee Connect; zigbee_apply_mode_boot is the 30 s fallback).
-      # WiFi is not connected yet at this point, so nothing is lost by doing this.
-      - lambda: |-
-          id(zigbee_uart).set_reconnect_interval(UINT32_MAX);
+    - priority: 700
+      then:
+        # Park the Zigbee TCP client until MQTT connects (mqtt on_connect runs
+        # zigbee_autostart; zigbee_apply_mode_boot is the 30 s fallback).
+        # WiFi is not connected yet at this point, so nothing is lost by doing this.
+        - lambda: |-
+            id(zigbee_uart).set_reconnect_interval(UINT32_MAX);
 
-      # LEDs light up one by one in red (runs in parallel with the rest)
-      - script.execute: led_boot_sequence
-      - delay: 1s
-      - lambda: |-
-          id(buzzer_boot_lockout) = false;
+        # LEDs light up one by one in red (runs in parallel with the rest)
+        - script.execute: led_boot_sequence
+        - delay: 1s
+        - lambda: |-
+            id(buzzer_boot_lockout) = false;
 
-      # Restore masked password display after components are ready
-      - delay: 2s
-      - lambda: |-
-          if (!id(mqtt_password_real).empty()) {
-            id(mqtt_password_text).publish_state("********");
-          } else {
-            id(mqtt_password_text).publish_state("");
-          }
+        # Restore masked password display after components are ready
+        - delay: 2s
+        - lambda: |-
+            if (!id(mqtt_password_real).empty()) {
+              id(mqtt_password_text).publish_state("********");
+            } else {
+              id(mqtt_password_text).publish_state("");
+            }
+
+    # Static / event-driven values are published ONCE here (after all components
+    # are set up). ESPHome re-sends the current state of every entity to MQTT on
+    # each (re)connect by itself, so they never need to be polled.
+    - priority: -100
+      then:
+        - lambda: |-
+            // An old saved empty melody would otherwise stay unpublished ("unknown" in HA).
+            if (id(rtttl_melody_text).state.empty()) {
+              id(rtttl_melody_text).publish_state(" ");
+            }
+        - component.update: esphome_version_text
+        - component.update: firmware_build_date_text
+        - component.update: device_id_text
+        - component.update: wifi_reset_status_text
+        - text_sensor.template.publish:
+            id: mqtt_status_text
+            state: "Disconnected"
 
 esp32:
   board: esp32dev
@@ -101,9 +179,6 @@ debug:
 
 preferences:
   flash_write_interval: 1min
-
-network:
-  enable_ipv6: true
 
 # Hardware UART to the E72-2G4M20S1E (ESP32 TX = GPIO32, ESP32 RX = GPIO33)
 uart:
@@ -124,8 +199,8 @@ uart_tcp_client:
   reconnect_interval: 5s
   # Zigbee links can be quiet for long periods, so silence must not force a reconnect.
   # "0s" did not disable stall detection on the device (it reconnected after 20 ms),
-  # so a long timeout is used instead.
-  stall_timeout: 600s
+  # and 600s closed the socket after 10 quiet minutes. 24h effectively disables it.
+  stall_timeout: 9d
 
 # Zigbee serial link: TCP server that acts as a UART (Zigbee Server mode).
 # Only one of client / server is active at a time (see the Zigbee Client Mode /
@@ -148,8 +223,6 @@ uart_bridge:
 time:
   - platform: sntp
     id: sntp_time
-
-
 
 web_server:
   port: 80
@@ -180,6 +253,8 @@ web_server:
       sorting_weight: 50
 
 mqtt:
+  idf_send_async: true
+  keepalive: 30s
   id: mqtt_client
   broker: "mqtt.meek-io.com"
   port: 1883
@@ -194,9 +269,8 @@ mqtt:
   discovery: true
   discovery_retain: true
   discovery_prefix: homeassistant
-  # ROOT CAUSE FIX: the default ("legacy") unique ID is only "ESP" + type + name
-  # (e.g. ESPbuttonstop_speaker), so it collided with the Meek MT3 device and HA
-  # ignored every entity with a shared name. "mac" puts this device's MAC in the ID.
+  # The default ("legacy") unique ID is only "ESP" + type + name, which collides
+  # with other Meek devices in Home Assistant. "mac" puts this device's MAC in the ID.
   discovery_unique_id_generator: mac
   # Availability: entities show "unavailable" in HA when the device is offline.
   birth_message:
@@ -209,16 +283,23 @@ mqtt:
     retain: true
   # Kept so USE_MQTT_TLS is defined and the cert setters get generated.
   # The script below clears/overrides it at runtime based on the security select.
-  certificate_authority: "-----BEGIN CERTIFICATE----- MIIFnzCCA4egAwIBAgIUWU6ZQJOY1WCmKGIqILKpyVMZFccwDQYJKoZIhvcNAQEL BQAwXzELMAkGA1UEBhMCTkwxEDAOBgNVBAgMB1plZWxhbmQxEzARBgNVBAcMCk1p ZGRlbGJ1cmcxDTALBgNVBAoMBE1lZWsxGjAYBgNVBAMMEU1lZWsgTVFUVCBSb290 IENBMB4XDTI2MTAxMTEwMTIzMFoXDTM2MTAwODEwMTIzMFowXzELMAkGA1UEBhMC TkwxEDAOBgNVBAgMB1plZWxhbmQxEzARBgNVBAcMCk1pZGRlbGJ1cmcxDTALBgNV BAoMBE1lZWsxGjAYBgNVBAMMEU1lZWsgTVFUVCBSb290IENBMIICIjANBgkqhkiG 9w0BAQEFAAOCAg8AMIICCgKCAgEAoad7C1xkCGIplaWH2TpCUKoRFiqJGHMxh4Kb gHuLzROwDCyqcUPcToQPUsfy9soSY7/pdTgH5lsbG6hd1JHSeRV0d2yu8oDvstpk rkgNECSvX2uw3oP5cJvaDGmUTcu9CT0FlBfz9tigO1yIndSeBDxuFh661dNtmV6d IVOGZ2dVl72F8W+tTe39qVrufQfafjhL72OsOki9AfRKqGCnb5wegHIAZf3zxH0g aus8guvbRLrPQhlSRyIJ6QmdKcMwh0Y+h23/G2utE4dqxzEI4Pv6nzeEW0ceUYmn DNzx24V/QvfEoWsfnjsvBCeUCPC5oiPWqo57zlcZ6eqS1tNB8K2MFqU3HT9yCS04 3GsXo6ZGMWfACYTZYiQyzqAPv+LncGIIQZ4eNgGCtigMCM+VsAWxGCKzz3PIp4Mo 31H7etUNYlSQy9oE1XFlaOMxE/irXS5i7/YoRR15lk9Gs0pPlWs+BqYMsBJUc1wc oOTx2kteDsD5BMVkncm/dB+wE2xrY1XiZMCMsfu39b/FAWlvjUiIqzWNBxkMyBRg kh/be6FOHPrNeNw3TXj86icHK8XWRqyyDQA03GEQLyvvrXfxmu3QTIA1xxuczHpr r4EBpoyACuNDbM+HX1eIGvtyijni2sFxEYH/eIZ1MbQh6m2mfya0D+76OF0+ARg4 1yS+hksCAwEAAaNTMFEwHQYDVR0OBBYEFEKGqish34vmEFBVF4DIgm1SqY+4MB8G A1UdIwQYMBaAFEKGqish34vmEFBVF4DIgm1SqY+4MA8GA1UdEwEB/wQFMAMBAf8w DQYJKoZIhvcNAQELBQADggIBAJg+secHLCSDG/WG1zBcABC/SfFgpJTHTztHh1C3 S9U1CUi65Xddy9J8LieFanuFSVs8TLOYWWfdsNcOyTDFJAX9yszxsLwPih0cVtmK LNWlfad2OegEuDJnUPT/WaP5KM2WO3sgw2XWnjeJo+AJz08AV/IkylqRp1rdG0vK FBn60w4P60nTOf/FvPcZYU8JDgZSApO8yE8f/rhKcu58NOaH7IYsV7lygejwv71S +qPMOBaBjJM+B36VlZeFfsJe+iaRFwkI/2yiCnlclQwQ/KdbhtrMc6r+NjSYzHZA Lg0uNBcY10fbofrb0iRFZ1QzvQ0QBvNdpQKayvt+X0I9b04q0n1kroLK0pQiSTpz iLd7DF8WfIm+UqByrZcRIn9w78gKkcqDbIxyp9LFSPXx+ozzHIFaXaLTvtoeRQhk QcCvW8LZ+NBl8eBphCFJ9zle47NEzhn1iAwsVlHk6Df7/Cpt4Tvq/Yp6ANys2pxs 0oYUfbU3EITtWZQn7NjML12c79uh1YHbAgus3MOXA+/4b5/DSZ8KIT4EoIJpiXUz uzb6jap5UjD862l6Yzv3JUpe0KfrV9m6WdKfyU39xVxTVdf33exfq5Q8jDHJ/Xde ZPXDgbxluIIwoMzQ2QxeL5M2NxS1j6VT9PHdYflBPte1Oz5L1GTfdekwovE7vnCn 63nY -----END CERTIFICATE-----"
+  certificate_authority: ${mqtt_ca_cert}
   skip_cert_cn_check: false
-  # Once connected to the broker, fade the status LEDs to white
   on_connect:
+    # MQTT Status is event-driven instead of polled every 5 s.
+    - text_sensor.template.publish:
+        id: mqtt_status_text
+        state: "Connected"
+    # Once connected to the broker, fade the status LEDs to white
     - script.execute: led_mqtt_connected
-    # Same as pressing "Zigbee Connect" in the UI: applies the active Zigbee mode
-    # (Client: Zigbee Server / Port + reconnect, Server: restart the listener)
-    - button.press: zigbee_connect_button
+    # Starts the saved Zigbee mode only the FIRST time after boot.
+    # Later MQTT reconnects do nothing to the serial link.
+    - script.execute: zigbee_autostart
   # Connection lost: status LEDs go back to red
   on_disconnect:
+    - text_sensor.template.publish:
+        id: mqtt_status_text
+        state: "Disconnected"
     - script.execute: led_mqtt_disconnected
 
 globals:
@@ -238,6 +319,13 @@ globals:
     restore_value: no
     initial_value: "false"
 
+  # true once the Zigbee link has been started after boot.
+  # Prevents MQTT (re)connects from restarting a healthy serial link.
+  - id: zigbee_started
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
   # active Zigbee link mode, survives reboots: "client", "server" or "none"
   - id: zigbee_mode
     type: std::string
@@ -253,7 +341,7 @@ script:
   - id: apply_mqtt_settings
     mode: restart
     then:
-      # NEW: let the boot load (LED sequence, UART bridge, WiFi/IPv6 setup) settle
+      # Let the boot load (LED sequence, UART bridge, WiFi setup) settle
       # before MQTT connects and publishes the discovery burst.
       - delay: 5s
       - lambda: |-
@@ -298,42 +386,28 @@ script:
           id(mqtt_client).set_password(id(mqtt_password_real));
 
           if (security == "MQTTS (Secure/TLS)") {
-            static const char *MQTT_CA_CERT =
-              "-----BEGIN CERTIFICATE-----\n"
-              "MIIFnzCCA4egAwIBAgIUWU6ZQJOY1WCmKGIqILKpyVMZFccwDQYJKoZIhvcNAQEL\n"
-              "BQAwXzELMAkGA1UEBhMCTkwxEDAOBgNVBAgMB1plZWxhbmQxEzARBgNVBAcMCk1p\n"
-              "ZGRlbGJ1cmcxDTALBgNVBAoMBE1lZWsxGjAYBgNVBAMMEU1lZWsgTVFUVCBSb290\n"
-              "IENBMB4XDTI2MTAxMTEwMTIzMFoXDTM2MTAwODEwMTIzMFowXzELMAkGA1UEBhMC\n"
-              "TkwxEDAOBgNVBAgMB1plZWxhbmQxEzARBgNVBAcMCk1pZGRlbGJ1cmcxDTALBgNV\n"
-              "BAoMBE1lZWsxGjAYBgNVBAMMEU1lZWsgTVFUVCBSb290IENBMIICIjANBgkqhkiG\n"
-              "9w0BAQEFAAOCAg8AMIICCgKCAgEAoad7C1xkCGIplaWH2TpCUKoRFiqJGHMxh4Kb\n"
-              "gHuLzROwDCyqcUPcToQPUsfy9soSY7/pdTgH5lsbG6hd1JHSeRV0d2yu8oDvstpk\n"
-              "rkgNECSvX2uw3oP5cJvaDGmUTcu9CT0FlBfz9tigO1yIndSeBDxuFh661dNtmV6d\n"
-              "IVOGZ2dVl72F8W+tTe39qVrufQfafjhL72OsOki9AfRKqGCnb5wegHIAZf3zxH0g\n"
-              "aus8guvbRLrPQhlSRyIJ6QmdKcMwh0Y+h23/G2utE4dqxzEI4Pv6nzeEW0ceUYmn\n"
-              "DNzx24V/QvfEoWsfnjsvBCeUCPC5oiPWqo57zlcZ6eqS1tNB8K2MFqU3HT9yCS04\n"
-              "3GsXo6ZGMWfACYTZYiQyzqAPv+LncGIIQZ4eNgGCtigMCM+VsAWxGCKzz3PIp4Mo\n"
-              "31H7etUNYlSQy9oE1XFlaOMxE/irXS5i7/YoRR15lk9Gs0pPlWs+BqYMsBJUc1wc\n"
-              "oOTx2kteDsD5BMVkncm/dB+wE2xrY1XiZMCMsfu39b/FAWlvjUiIqzWNBxkMyBRg\n"
-              "kh/be6FOHPrNeNw3TXj86icHK8XWRqyyDQA03GEQLyvvrXfxmu3QTIA1xxuczHpr\n"
-              "r4EBpoyACuNDbM+HX1eIGvtyijni2sFxEYH/eIZ1MbQh6m2mfya0D+76OF0+ARg4\n"
-              "1yS+hksCAwEAAaNTMFEwHQYDVR0OBBYEFEKGqish34vmEFBVF4DIgm1SqY+4MB8G\n"
-              "A1UdIwQYMBaAFEKGqish34vmEFBVF4DIgm1SqY+4MA8GA1UdEwEB/wQFMAMBAf8w\n"
-              "DQYJKoZIhvcNAQELBQADggIBAJg+secHLCSDG/WG1zBcABC/SfFgpJTHTztHh1C3\n"
-              "S9U1CUi65Xddy9J8LieFanuFSVs8TLOYWWfdsNcOyTDFJAX9yszxsLwPih0cVtmK\n"
-              "LNWlfad2OegEuDJnUPT/WaP5KM2WO3sgw2XWnjeJo+AJz08AV/IkylqRp1rdG0vK\n"
-              "FBn60w4P60nTOf/FvPcZYU8JDgZSApO8yE8f/rhKcu58NOaH7IYsV7lygejwv71S\n"
-              "+qPMOBaBjJM+B36VlZeFfsJe+iaRFwkI/2yiCnlclQwQ/KdbhtrMc6r+NjSYzHZA\n"
-              "Lg0uNBcY10fbofrb0iRFZ1QzvQ0QBvNdpQKayvt+X0I9b04q0n1kroLK0pQiSTpz\n"
-              "iLd7DF8WfIm+UqByrZcRIn9w78gKkcqDbIxyp9LFSPXx+ozzHIFaXaLTvtoeRQhk\n"
-              "QcCvW8LZ+NBl8eBphCFJ9zle47NEzhn1iAwsVlHk6Df7/Cpt4Tvq/Yp6ANys2pxs\n"
-              "0oYUfbU3EITtWZQn7NjML12c79uh1YHbAgus3MOXA+/4b5/DSZ8KIT4EoIJpiXUz\n"
-              "uzb6jap5UjD862l6Yzv3JUpe0KfrV9m6WdKfyU39xVxTVdf33exfq5Q8jDHJ/Xde\n"
-              "ZPXDgbxluIIwoMzQ2QxeL5M2NxS1j6VT9PHdYflBPte1Oz5L1GTfdekwovE7vnCn\n"
-              "63nY\n"
-              "-----END CERTIFICATE-----\n";
+            // Same certificate as in `mqtt: certificate_authority`, from the
+            // `mqtt_ca_cert` substitution. ESPHome indents every line of a
+            // lambda, which would put spaces inside the PEM body (mbedTLS error
+            // -0x112C), so leading whitespace is stripped from each line here.
+            // Static: the MQTT client keeps the pointer, so it must stay alive.
+            static std::string MQTT_CA_CERT;
+            if (MQTT_CA_CERT.empty()) {
+              const char *raw = R"CERT(${mqtt_ca_cert})CERT";
+              bool at_line_start = true;
+              for (const char *c = raw; *c != '\0'; c++) {
+                if (*c == '\n') {
+                  at_line_start = true;
+                } else if (at_line_start && (*c == ' ' || *c == '\t' || *c == '\r')) {
+                  continue;
+                } else {
+                  at_line_start = false;
+                }
+                MQTT_CA_CERT += *c;
+              }
+            }
 
-            id(mqtt_client).set_ca_certificate(MQTT_CA_CERT);
+            id(mqtt_client).set_ca_certificate(MQTT_CA_CERT.c_str());
             id(mqtt_client).set_skip_cert_cn_check(false);
             ESP_LOGI("mqtt_config", "MQTTS enabled: TLS will be used.");
           } else {
@@ -421,7 +495,6 @@ script:
 
   # Applies the current Zigbee Server / Port values and forces a reconnect.
   # Unlike apply_zigbee_settings, this runs every time it is called.
-  # NOTE: assumes uart_tcp_client exposes disconnect() (see ASSUMED below).
   - id: zigbee_connect_now
     mode: restart
     then:
@@ -578,11 +651,30 @@ script:
             # Applies the Zigbee Server / Port values and connects
             - script.execute: zigbee_connect_now
 
+  # Starts the saved Zigbee mode exactly once per boot.
+  # Called by MQTT on_connect and by the 30 s fallback below, whichever comes first.
+  # Later MQTT reconnects find zigbee_started = true and leave the serial link alone.
+  - id: zigbee_autostart
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (id(zigbee_started)) {
+                return false;
+              }
+              id(zigbee_started) = true;
+              return true;
+          then:
+            - script.execute:
+                id: zigbee_apply_mode
+                mode: !lambda 'return id(zigbee_mode);'
+
   # Fallback start of the saved Zigbee mode (after WiFi is up).
-  # Normally the Zigbee link is started by the MQTT on_connect trigger, which presses
-  # the "Zigbee Connect" button. If MQTT is still not connected 30 s after WiFi came
-  # up (broker down, wrong settings), the mode is applied here once, so Zigbee never
-  # depends on MQTT.
+  # Normally the Zigbee link is started by the MQTT on_connect trigger via
+  # zigbee_autostart. If MQTT is still not connected 30 s after WiFi came up
+  # (broker down, wrong settings), zigbee_autostart is called here, so Zigbee never
+  # depends on MQTT. If it has already run, this does nothing.
   - id: zigbee_apply_mode_boot
     mode: restart
     then:
@@ -590,23 +682,7 @@ script:
           condition:
             mqtt.connected:
           timeout: 30s
-      - if:
-          condition:
-            lambda: |-
-              // MQTT connected in time: its on_connect already pressed Zigbee Connect
-              if (id(mqtt_client).is_connected()) {
-                return false;
-              }
-              static bool applied = false;
-              if (applied) {
-                return false;
-              }
-              applied = true;
-              return true;
-          then:
-            - script.execute:
-                id: zigbee_apply_mode
-                mode: !lambda 'return id(zigbee_mode);'
+      - script.execute: zigbee_autostart
 
   # Boot sequence. LED 1..4 light up one by one in red at 25% (700 ms apart).
   # Skipped if the LED Strip light is on (e.g. an effect is running).
@@ -773,6 +849,7 @@ text:
   - platform: template
     name: "MQTT Broker"
     id: mqtt_broker_text
+    discovery: false   # hidden from Home Assistant, still in the web UI
     entity_category: ""
     mode: text
     optimistic: true
@@ -787,6 +864,7 @@ text:
   - platform: template
     name: "MQTT Port"
     id: mqtt_port_text
+    discovery: false   # hidden from Home Assistant, still in the web UI
     entity_category: ""
     mode: text
     optimistic: true
@@ -802,6 +880,7 @@ text:
   - platform: template
     name: "MQTT Username"
     id: mqtt_username_text
+    discovery: false   # hidden from Home Assistant, still in the web UI
     entity_category: ""
     mode: text
     optimistic: true
@@ -816,6 +895,7 @@ text:
   - platform: template
     name: "MQTT Password"
     id: mqtt_password_text
+    discovery: false   # hidden from Home Assistant, still in the web UI
     entity_category: ""
     mode: text
     optimistic: true
@@ -839,9 +919,11 @@ text:
     id: rtttl_melody_text
     entity_category: ""
     mode: text
-    optimistic: true
+    # Not optimistic: set_action publishes the state itself (see below).
     restore_value: true
-    initial_value: ""
+    # A single space = "blank". An empty string is never published, which makes
+    # Home Assistant show "unknown".
+    initial_value: " "
     max_length: 255
     icon: mdi:music-note-plus
     web_server:
@@ -849,9 +931,12 @@ text:
       sorting_weight: 60
     set_action:
       - rtttl.stop
+      - lambda: |-
+          // Publish a single space instead of an empty string (see initial_value).
+          id(rtttl_melody_text).publish_state(x.empty() ? std::string(" ") : x);
       - if:
           condition:
-            lambda: 'return !x.empty();'
+            lambda: 'return x.find_first_not_of(" \t") != std::string::npos;'
           then:
             - rtttl.play: !lambda 'return x;'
 
@@ -859,6 +944,7 @@ button:
   - platform: template
     name: "Save and Reboot"
     id: save_and_reboot_button
+    discovery: false   # hidden from Home Assistant, still in the web UI
     icon: mdi:content-save-alert
     entity_category: ""
     on_press:
@@ -893,6 +979,7 @@ button:
   - platform: template
     name: "Reset WiFi Settings"
     id: reset_wifi_settings_button
+    discovery: false   # hidden from Home Assistant, still in the web UI
     icon: mdi:wifi-cog
     entity_category: ""
     web_server:
@@ -926,7 +1013,9 @@ button:
                 format: "WiFi reset armed. Press the button again within 10 seconds to confirm."
             - script.execute: wifi_reset_arm_timer
 
-  # Applies the Zigbee settings for the active mode (see zigbee_apply_mode)
+  # Applies the Zigbee settings for the active mode (see zigbee_apply_mode).
+  # This is a deliberate manual action: in Client mode it DOES drop and re-open
+  # the TCP socket. It is no longer triggered automatically by MQTT reconnects.
   - platform: template
     name: "Zigbee Connect"
     id: zigbee_connect_button
@@ -999,86 +1088,36 @@ button:
           condition:
             lambda: 'return !id(buzzer_boot_lockout);'
           then:
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Mario";'
-                then:
-                  - rtttl.play: "Mario:d=16,o=5,b=100:32p,e6,e6,p,e6,p,c6,e6,p,g6,8p,p,g,8p,32p,c6,8p,g,8p,e,8p,a,p,b,p,a#,a,p,g,e6,g6,a6,p,f6,g6,p,e6,p,c6,d6,b,4p,g6,f#6,f6,d#6,p,e6,p,g#,a,c6,p,a,c6,d6,8p,8d#6,p,d6,8p,8c6"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Nokia";'
-                then:
-                  - rtttl.play: "NokiaTune:d=16,o=5,b=64:32f6,32d#6,g,a,32d6,32c6,d#,f,32c6,32a#,d,f,8a#."
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Alarm";'
-                then:
-                  - rtttl.play: "alarm:d=8,o=5,b=180:c,e,g,c6,g,e,c,e,g,c6,g,e"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Star Wars";'
-                then:
-                  - rtttl.play: "starwars:d=8,o=6,b=180:f5,f5,f5,2a#5.,2f.,d#,d,c,2a#.,4f.,d#,d,c,2a#.,4f.,d#,d,d#,2c,4p,f5,f5,f5,2a#5.,2f.,d#,d,c,2a#.,4f.,d#,d,c,2a#.,4f.,d#,d,d#,2c"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Imperial March";'
-                then:
-                  - rtttl.play: "Imperial March:o=5,d=4,b=120:e,e,e,8c,16p,16g,e,8c,16p,16g,e,p,b,b,b,8c6,16p,16g,d#,8c,16p,16g,e,8"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Happy Birthday";'
-                then:
-                  - rtttl.play: "Happy Birthday:o=5,d=4,b=125:8g.,16g,a,g,c6,2b,8g.,16g,a,g,d6,2c6,8g.,16g,g6,e6,c6,b,a,8f6.,16f6,e6,c6,d6,2c6,8g.,16g,a,g,c6,2b,8g.,16g,a,g,d6,2c6,8g.,16g,g6,e6,c6,b,a,8f6.,16f6,e6,c6,d6,2c6"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Rudolph the Red Nosed Reindeer";'
-                then:
-                  - rtttl.play: "Rudolph the Red Nosed Raindeer:o=5,d=8,b=250,b=250:g,4a,g,4e,4c6,4a,2g.,g,a,g,a,4g,4c6,2b.,4p,f,4g,f,4d,4b,4a,2g.,g,a,g,a,4g,4a,2e.,4p,g,4a,a,4e,4c6,4a,2g.,g,a,g,a,4g,4d6,2c6.,4p,4a,4a,4c6,4a,4g,4e,2g,4d,4e,4g,4a,4b,4b,2b,4c6,4c6,4b,4a,4g,4f,2d,g,4a,g,4e,4c6,4a,2g.,g,a,g,a,4g,4c6,2b.,4p,f,4g,f,4d,4b,4a,2g.,4g,4a,4g,4a,2g,2d6,1c6.."
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Door Bell";'
-                then:
-                  - rtttl.play: "Door Bell:d=16,o=6,b=120:e,g,e,g,e,g,e,g,2p,e,g,e,g,e,g,e,g"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Office Ring";'
-                then:
-                  - rtttl.play: "Office Ring:d=32,o=6,b=160:f,g,f,g,f,g,f,g,f,g,f,g,f,g,f,g,4p,f,g,f,g,f,g,f,g,f,g,f,g,f,g,f,g"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Tetris";'
-                then:
-                  - rtttl.play: "Tetris:d=4,o=5,b=160:e6,8b,8c6,8d6,16e6,16d6,8c6,8b,a,8a,8c6,e6,8d6,8c6,b,8b,8c6,d6,e6,c6,a,2a,8p,d6,8f6,a6,8g6,8f6,e6,8c6,e6,8d6,8c6,b,8b,8c6,d6,e6,c6,a,a"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Pacman";'
-                then:
-                  - rtttl.play: "Pacman:d=4,o=5,b=112:32b,32p,32b6,32p,32f#6,32p,32d#6,32p,32b6,32f#6,16p,16d#6,16p,32c6,32p,32c7,32p,32g6,32p,32e6,32p,32c7,32g6,16p,16e6,16p,32b,32p,32b6,32p,32f#6,32p,32d#6,32p,32b6,32f#6,16p,16d#6,16p,32d#6,32e6,32f6,32p,32f6,32f#6,32g6,32p,32g6,32g#6,32a6,32p,32b.6"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Indiana Jones";'
-                then:
-                  - rtttl.play: "Indiana Jones:d=4,o=5,b=250:e,8p,8f,8g,8p,1c6,8p.,d,8p,8e,1f,p.,g,8p,8a,8b,8p,1f6,p,a,8p,8b,2c6,2d6,2e6,e,8p,8f,8g,8p,1c6,p,d6,8p,8e6,1f.6,g,8p,8g,e.6,8p,d6,8p,8g,e.6,8p,d6,8p,8g,f.6,8p,e6,8p,8d6,2c6"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Mission Impossible";'
-                then:
-                  - rtttl.play: "MissionImpossible:d=4,o=5,b=180:16d5,16d#5,16d5,16d#5,16d5,16d#5,16d5,16d#5,16d5,16d#5,16d5,16d#5,16d5,16d#5,16d5,16d#5,16a#4,16c5,16d5,8d5,8d5,16a#4,16c5,16d5,16d#5,16f5,16d#5,16d5,16c5,16a#4,8a#4,8a#4,16a#4,16c5,16d5,8d5,8d5,16a#4,16c5,16d5,16d#5,16f5,16d#5,16d5,16c5,16a#4"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Harry Potter";'
-                then:
-                  - rtttl.play: "HarryPotter:d=4,o=5,b=125:8b,8e6,8g6,8f#6,8e6,8b6,a6,8f#6,8e6,8g6,8f#6,8d#6,8f6,b,8b,8e6,8g6,8f#6,8e6,8b6,2d7,8c#7,8c7,8g#6,8c7,8b6,8a#6,8a6,8g#6,8a6,8e6"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "Jingle Bells";'
-                then:
-                  - rtttl.play: "JingleBells:d=4,o=5,b=170:b,b,b,8p,b,b,b,8p,b,d6,g.,8a,2b,c6,c6,c6.,8c6,c6,b,b,8b,8b,b,a,a,b,2a,2d6"
-            - if:
-                condition:
-                  lambda: 'return id(buzzer_melody).current_option() == "The Simpsons";'
-                then:
-                  - rtttl.play: "TheSimpsons:d=4,o=5,b=160:c.6,e6,f#6,8a6,g.6,e6,c6,8a,8f#,8f#,8f#,2g,8p,8p,8f#,8f#,8f#,8g,a#.,8c6,8c6,8c6,c6"
+            # One lookup table instead of 16 if-blocks (same tunes as the Meek MT3).
+            # The names must match the options of the "Speaker Melody" select.
+            - lambda: |-
+                static const struct { const char *name; const char *tune; } MELODIES[] = {
+                  {"Mario", "Mario:d=16,o=5,b=100:32p,e6,e6,p,e6,p,c6,e6,p,g6,8p,p,g,8p,32p,c6,8p,g,8p,e,8p,a,p,b,p,a#,a,p,g,e6,g6,a6,p,f6,g6,p,e6,p,c6,d6,b,4p,g6,f#6,f6,d#6,p,e6,p,g#,a,c6,p,a,c6,d6,8p,8d#6,p,d6,8p,8c6"},
+                  {"Nokia", "NokiaTune:d=16,o=5,b=64:32f6,32d#6,g,a,32d6,32c6,d#,f,32c6,32a#,d,f,8a#."},
+                  {"Alarm", "alarm:d=8,o=5,b=180:c,e,g,c6,g,e,c,e,g,c6,g,e"},
+                  {"Star Wars", "starwars:d=8,o=6,b=180:f5,f5,f5,2a#5.,2f.,d#,d,c,2a#.,4f.,d#,d,c,2a#.,4f.,d#,d,d#,2c,4p,f5,f5,f5,2a#5.,2f.,d#,d,c,2a#.,4f.,d#,d,c,2a#.,4f.,d#,d,d#,2c"},
+                  {"Imperial March", "Imperial March:o=5,d=4,b=120:e,e,e,8c,16p,16g,e,8c,16p,16g,e,p,b,b,b,8c6,16p,16g,d#,8c,16p,16g,e,8"},
+                  {"Happy Birthday", "Happy Birthday:o=5,d=4,b=125:8g.,16g,a,g,c6,2b,8g.,16g,a,g,d6,2c6,8g.,16g,g6,e6,c6,b,a,8f6.,16f6,e6,c6,d6,2c6,8g.,16g,a,g,c6,2b,8g.,16g,a,g,d6,2c6,8g.,16g,g6,e6,c6,b,a,8f6.,16f6,e6,c6,d6,2c6"},
+                  {"Rudolph the Red Nosed Reindeer", "Rudolph the Red Nosed Reindeer:o=5,d=8,b=250:g,4a,g,4e,4c6,4a,2g.,g,a,g,a,4g,4c6,2b.,4p,f,4g,f,4d,4b,4a,2g.,g,a,g,a,4g,4a,2e.,4p,g,4a,a,4e,4c6,4a,2g.,g,a,g,a,4g,4d6,2c6.,4p,4a,4a,4c6,4a,4g,4e,2g,4d,4e,4g,4a,4b,4b,2b,4c6,4c6,4b,4a,4g,4f,2d,g,4a,g,4e,4c6,4a,2g.,g,a,g,a,4g,4c6,2b.,4p,f,4g,f,4d,4b,4a,2g.,4g,4a,4g,4a,2g,2d6,1c6."},
+                  {"Door Bell", "Door Bell:d=16,o=6,b=120:e,g,e,g,e,g,e,g,2p,e,g,e,g,e,g,e,g"},
+                  {"Office Ring", "Office Ring:d=32,o=6,b=160:f,g,f,g,f,g,f,g,f,g,f,g,f,g,f,g,4p,f,g,f,g,f,g,f,g,f,g,f,g,f,g,f,g"},
+                  {"Tetris", "Tetris:d=4,o=5,b=160:e6,8b,8c6,8d6,16e6,16d6,8c6,8b,a,8a,8c6,e6,8d6,8c6,b,8b,8c6,d6,e6,c6,a,2a,8p,d6,8f6,a6,8g6,8f6,e6,8c6,e6,8d6,8c6,b,8b,8c6,d6,e6,c6,a,a"},
+                  {"Pacman", "Pacman:d=4,o=5,b=112:32b,32p,32b6,32p,32f#6,32p,32d#6,32p,32b6,32f#6,16p,16d#6,16p,32c6,32p,32c7,32p,32g6,32p,32e6,32p,32c7,32g6,16p,16e6,16p,32b,32p,32b6,32p,32f#6,32p,32d#6,32p,32b6,32f#6,16p,16d#6,16p,32d#6,32e6,32f6,32p,32f6,32f#6,32g6,32p,32g6,32g#6,32a6,32p,32b.6"},
+                  {"Indiana Jones", "Indiana Jones:d=4,o=5,b=250:e,8p,8f,8g,8p,1c6,8p.,d,8p,8e,1f,p.,g,8p,8a,8b,8p,1f6,p,a,8p,8b,2c6,2d6,2e6,e,8p,8f,8g,8p,1c6,p,d6,8p,8e6,1f.6,g,8p,8g,e.6,8p,d6,8p,8g,e.6,8p,d6,8p,8g,f.6,8p,e6,8p,8d6,2c6"},
+                  {"Mission Impossible", "MissionImpossible:d=4,o=6,b=100:32d,32d#,32d,32d#,32d,32d#,32d,32d#,32d,32d,32d#,32e,32f,32f#,32g,16g,8p,16g,8p,16a#,16p,16c7,16p,16g,8p,16g,8p,16f,16p,16f#,16p,16g,8p,16g,8p,16a#,16p,16c7,16p,16g,8p,16g,8p,16f,16p,16f#,16p,16a#,16g,2d,32p,16a#,16g,2c#,32p,16a#,16g,2c,16p,16a#5,16c"},
+                  {"Harry Potter", "HarryPotter:d=4,o=5,b=125:8b,8e6,8g6,8f#6,8e6,8b6,a6,8f#6,8e6,8g6,8f#6,8d#6,8f6,b,8b,8e6,8g6,8f#6,8e6,8b6,2d7,8c#7,8c7,8g#6,8c7,8b6,8a#6,8a6,8g#6,8a6,8e6"},
+                  {"Jingle Bells", "JingleBells:d=4,o=5,b=170:b,b,b,8p,b,b,b,8p,b,d6,g.,8a,2b,c6,c6,c6.,8c6,c6,b,b,8b,8b,b,a,a,b,2a,2d6"},
+                  {"The Simpsons", "TheSimpsons:d=4,o=5,b=160:c.6,e6,f#6,8a6,g.6,e6,c6,8a,8f#,8f#,8f#,2g,8p,8p,8f#,8f#,8f#,8g,a#.,8c6,8c6,8c6,c6"},
+                };
+
+                const std::string selected(id(buzzer_melody).current_option());
+                for (const auto &m : MELODIES) {
+                  if (selected == m.name) {
+                    id(rtttl_buzzer).play(m.tune);
+                    return;
+                  }
+                }
+                ESP_LOGW("melody", "No tune defined for '%s'", selected.c_str());
 
   - platform: template
     name: "Play Entered RTTTL Melody"
@@ -1096,7 +1135,7 @@ button:
           then:
             - if:
                 condition:
-                  lambda: 'return !id(rtttl_melody_text).state.empty();'
+                  lambda: 'return id(rtttl_melody_text).state.find_first_not_of(" \t") != std::string::npos;'
                 then:
                   - rtttl.play: !lambda 'return id(rtttl_melody_text).state;'
                 else:
@@ -1118,6 +1157,7 @@ button:
   - platform: template
     name: "Reset Settings"
     id: reset_settings_button
+    discovery: false   # hidden from Home Assistant, still in the web UI
     icon: mdi:restore
     entity_category: ""
     web_server:
@@ -1172,22 +1212,17 @@ text_sensor:
     id: mqtt_status_text
     icon: mdi:cloud-check
     entity_category: ""
-    update_interval: 5s
+    update_interval: never   # updated by mqtt on_connect / on_disconnect
     web_server:
       sorting_group_id: mqtt_details_group
       sorting_weight: 5
-    lambda: |-
-      if (id(mqtt_client).is_connected()) {
-        return {"Connected"};
-      }
-      return {"Disconnected"};
 
   - platform: template
     name: "Device ID"
     id: device_id_text
     icon: mdi:identifier
     entity_category: ""
-    update_interval: 60s
+    update_interval: never   # static: published once at boot
     web_server:
       sorting_group_id: device_details_group
       sorting_weight: 5
@@ -1204,7 +1239,7 @@ text_sensor:
     id: wifi_reset_status_text
     icon: mdi:wifi-alert
     entity_category: ""
-    update_interval: 5s
+    update_interval: never   # updated by the wifi_reset_* scripts
     web_server:
       sorting_group_id: network_details_group
       sorting_weight: 111
@@ -1219,7 +1254,7 @@ text_sensor:
     id: esphome_version_text
     icon: mdi:chip
     entity_category: ""
-    update_interval: 60s
+    update_interval: never   # static: published once at boot
     web_server:
       sorting_group_id: device_details_group
       sorting_weight: 10
@@ -1231,7 +1266,7 @@ text_sensor:
     id: firmware_build_date_text
     icon: mdi:calendar
     entity_category: ""
-    update_interval: 60s
+    update_interval: never   # static: published once at boot
     web_server:
       sorting_group_id: device_details_group
       sorting_weight: 20
@@ -1273,6 +1308,7 @@ text_sensor:
     name: "IP Address (IPv4)"
     id: ip_ipv4
     icon: mdi:ip-network
+    update_interval: never   # updated on WiFi connect
     web_server:
       sorting_group_id: network_details_group
       sorting_weight: 80
@@ -1285,23 +1321,6 @@ text_sensor:
         }
       }
       return {"Not Connected"};
-
-  - platform: template
-    name: "IP Address (IPv6)"
-    id: ip_ipv6
-    icon: mdi:ip-network-outline
-    web_server:
-      sorting_group_id: network_details_group
-      sorting_weight: 85
-    lambda: |-
-      for (auto &addr : esphome::network::get_ip_addresses()) {
-        if (addr.is_set() && addr.is_ip6()) {
-          char ip_buf[esphome::network::IP_ADDRESS_BUFFER_SIZE];
-          addr.str_to(ip_buf);
-          return {std::string(ip_buf)};
-        }
-      }
-      return {"No IPv6 Address"};
 
   - platform: template
     name: "Uptime"
@@ -1331,6 +1350,12 @@ sensor:
     update_interval: 60s
     entity_category: ""
     icon: mdi:wifi
+    filters:
+      - delta: 5          # only publish when the signal moved >= 5 dBm
+    on_value:
+      - sensor.template.publish:
+          id: wifi_percentage
+          state: !lambda 'return min(max(2 * (x + 100.0f), 0.0f), 100.0f);'
     web_server:
       sorting_group_id: network_details_group
       sorting_weight: 50
@@ -1338,12 +1363,10 @@ sensor:
   - platform: template
     name: "WiFi Signal (%)"
     id: wifi_percentage
-    update_interval: 60s
+    update_interval: never   # published together with WiFi Signal (dBm)
     entity_category: ""
     unit_of_measurement: "%"
     icon: mdi:wifi-strength-4
-    lambda: |-
-      return min(max(2 * (id(wifi_dbm).state + 100.0f), 0.0f), 100.0f);
     web_server:
       sorting_group_id: network_details_group
       sorting_weight: 60
@@ -1357,17 +1380,23 @@ sensor:
     free:
       entity_category: ""
       name: "Heap Free"
+      filters:
+        - delta: 5000
       web_server:
         sorting_group_id: device_details_group
         sorting_weight: 40
     block:
       entity_category: ""
       name: "Heap Max Block"
+      filters:
+        - delta: 5000
       web_server:
         sorting_group_id: device_details_group
         sorting_weight: 50
 
 light:
+  # Exposed to Home Assistant as light.meek_zigbee_led_strip (kept exposed on purpose:
+  # automations use it). The effects are identical to the Meek MT3.
   - platform: esp32_rmt_led_strip
     name: "LED Strip"
     id: led_strip
@@ -1570,6 +1599,7 @@ select:
   - platform: template
     name: "MQTT Security"
     id: mqtt_security_select
+    discovery: false   # hidden from Home Assistant, still in the web UI
     entity_category: ""
     icon: mdi:lock-check
     optimistic: true
@@ -1582,6 +1612,8 @@ select:
       sorting_group_id: mqtt_details_group
       sorting_weight: 45
 
+  # NOTE: the option names must match the names in the MELODIES table of the
+  # "Play Selected Melody" button.
   - platform: template
     name: "Speaker Melody"
     id: buzzer_melody
@@ -1611,8 +1643,9 @@ select:
       sorting_group_id: speaker_group
       sorting_weight: 80
 
-  # Drop-down for the LED Strip effects (shows up in Home Assistant like the Speaker
-  # Melody select). The option names must match the effect names of the "LED Strip" light.
+  # NOTE: the option names must match the effect names of the "LED Strip" light.
+  # "Off" switches the strip off and brings the status LEDs back
+  # (the MT3 maps "Off" to the "None" effect instead, because it has no status LEDs).
   # Not restored at boot, so the strip always starts in status-LED mode.
   - platform: template
     name: "LED Effect"
@@ -1702,6 +1735,32 @@ switch:
           id: zigbee_apply_mode
           mode: "none"
 
+  # Heartbeat switch. The interval at the bottom of this file sets it ON and
+  # publishes an ON message every 3 s while MQTT is connected to
+  # mqtt.meek-io.com; otherwise it is set OFF. It cannot be switched by hand:
+  # any command just re-evaluates the connection.
+  - platform: template
+    id: zigbee2mqtt_switch
+    name: "Zigbee2MQTT"
+    icon: mdi:zigbee
+    entity_category: ""
+    optimistic: false
+    restore_mode: ALWAYS_OFF
+    state_topic: "meek-zigbee/switch/zigbee2mqtt/state"
+    web_server:
+      sorting_group_id: zigbee_details_group
+      sorting_weight: 3
+    turn_on_action:
+      - lambda: |-
+          id(zigbee2mqtt_switch).publish_state(
+              id(mqtt_client).is_connected() &&
+              id(mqtt_broker_text).state == "mqtt.meek-io.com");
+    turn_off_action:
+      - lambda: |-
+          id(zigbee2mqtt_switch).publish_state(
+              id(mqtt_client).is_connected() &&
+              id(mqtt_broker_text).state == "mqtt.meek-io.com");
+
   # E72 BSL pin (GPIO27): switch ON = pin driven LOW = bootloader requested
   - platform: gpio
     id: zigbee_bsl_pin
@@ -1729,3 +1788,20 @@ switch:
     web_server:
       sorting_group_id: zigbee_details_group
       sorting_weight: 60
+
+# Zigbee2MQTT heartbeat: every 3 s, ON while connected to mqtt.meek-io.com,
+# otherwise OFF. The explicit mqtt.publish guarantees an ON message every 3 s
+# even though the switch state itself does not change.
+interval:
+  - interval: 3s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(mqtt_client).is_connected() && id(mqtt_broker_text).state == "mqtt.meek-io.com";'
+          then:
+            - switch.turn_on: zigbee2mqtt_switch
+            - mqtt.publish:
+                topic: "meek-zigbee/switch/zigbee2mqtt/state"
+                payload: "ON"
+          else:
+            - switch.turn_off: zigbee2mqtt_switch
