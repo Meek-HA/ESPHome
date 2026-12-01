@@ -158,6 +158,16 @@ preferences:
 time:
   - platform: sntp
     id: sntp_time
+    # ADDED: power-cycle the Touch ICs on the 25th of every month at 03:00
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: 3
+        days_of_month: 25
+        then:
+          - switch.turn_off: touch_ics_output
+          - delay: 3s
+          - switch.turn_on: touch_ics_output
 
 
 
@@ -959,10 +969,20 @@ sensor:
         sorting_weight: 50
 
   # ADDED: LD2410 radar sensors
+  # CHANGED: each sensor now has a lambda filter that (1) blocks everything when
+  # "Radar Enabled" is off and (2) limits updates to one per "Radar Min Update Interval".
   - platform: ld2410
     moving_distance:
       name: "Radar Moving Distance"
       filters:
+        - lambda: |-
+            static uint32_t last = 0;
+            if (!id(radar_enabled).state) return {};
+            const uint32_t interval = (uint32_t)(id(radar_rate_limit).state * 1000.0f);
+            const uint32_t now = millis();
+            if (interval > 0 && last != 0 && (now - last) < interval) return {};
+            last = now;
+            return x;
         - delta: 20
       entity_category: ""
       web_server:
@@ -971,6 +991,14 @@ sensor:
     still_distance:
       name: "Radar Still Distance"
       filters:
+        - lambda: |-
+            static uint32_t last = 0;
+            if (!id(radar_enabled).state) return {};
+            const uint32_t interval = (uint32_t)(id(radar_rate_limit).state * 1000.0f);
+            const uint32_t now = millis();
+            if (interval > 0 && last != 0 && (now - last) < interval) return {};
+            last = now;
+            return x;
         - delta: 20
       entity_category: ""
       web_server:
@@ -979,6 +1007,14 @@ sensor:
     moving_energy:
       name: "Radar Moving Energy"
       filters:
+        - lambda: |-
+            static uint32_t last = 0;
+            if (!id(radar_enabled).state) return {};
+            const uint32_t interval = (uint32_t)(id(radar_rate_limit).state * 1000.0f);
+            const uint32_t now = millis();
+            if (interval > 0 && last != 0 && (now - last) < interval) return {};
+            last = now;
+            return x;
         - delta: 10
       entity_category: ""
       web_server:
@@ -987,6 +1023,14 @@ sensor:
     still_energy:
       name: "Radar Still Energy"
       filters:
+        - lambda: |-
+            static uint32_t last = 0;
+            if (!id(radar_enabled).state) return {};
+            const uint32_t interval = (uint32_t)(id(radar_rate_limit).state * 1000.0f);
+            const uint32_t now = millis();
+            if (interval > 0 && last != 0 && (now - last) < interval) return {};
+            last = now;
+            return x;
         - delta: 10
       entity_category: ""
       web_server:
@@ -995,6 +1039,14 @@ sensor:
     detection_distance:
       name: "Radar Detection Distance"
       filters:
+        - lambda: |-
+            static uint32_t last = 0;
+            if (!id(radar_enabled).state) return {};
+            const uint32_t interval = (uint32_t)(id(radar_rate_limit).state * 1000.0f);
+            const uint32_t now = millis();
+            if (interval > 0 && last != 0 && (now - last) < interval) return {};
+            last = now;
+            return x;
         - delta: 20
       entity_category: ""
       web_server:
@@ -1238,6 +1290,24 @@ number:
     set_action:
       - lambda: |-
           id(rtttl_buzzer).set_gain(x / 100.0f);
+
+  # ADDED: minimum time between radar updates. 0 = no limit, 5 = 1 message per 5 s
+  - platform: template
+    id: radar_rate_limit
+    name: "Radar Min Update Interval"
+    entity_category: ""
+    icon: mdi:timer-sand
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 5
+    step: 0.1
+    unit_of_measurement: "s"
+    mode: slider
+    web_server:
+      sorting_group_id: radar_group
+      sorting_weight: 6
 
   # ADDED: LD2410 radar numbers
   - platform: ld2410
@@ -1553,6 +1623,18 @@ switch:
       sorting_group_id: sensors_control_group
       sorting_weight: 70
 
+  # ADDED: master on/off for the radar
+  - platform: template
+    id: radar_enabled
+    name: "Radar Enabled"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: ""
+    icon: mdi:radar
+    web_server:
+      sorting_group_id: radar_group
+      sorting_weight: 5
+
   # ADDED: LD2410 radar switches
   - platform: ld2410
     engineering_mode:
@@ -1628,22 +1710,35 @@ binary_sensor:
       sorting_weight: 40
 
   # ADDED: LD2410 radar binary sensors
+  # CHANGED: each has a lambda filter that forces "off" while "Radar Enabled" is off.
   - platform: ld2410
     has_target:
       name: "Radar Presence"
       id: radar_has_target
+      filters:
+        - lambda: |-
+            if (!id(radar_enabled).state) return false;
+            return x;
       entity_category: ""
       web_server:
         sorting_group_id: radar_group
         sorting_weight: 10
     has_moving_target:
       name: "Radar Moving Target"
+      filters:
+        - lambda: |-
+            if (!id(radar_enabled).state) return false;
+            return x;
       entity_category: ""
       web_server:
         sorting_group_id: radar_group
         sorting_weight: 20
     has_still_target:
       name: "Radar Still Target"
+      filters:
+        - lambda: |-
+            if (!id(radar_enabled).state) return false;
+            return x;
       entity_category: ""
       web_server:
         sorting_group_id: radar_group
