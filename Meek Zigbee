@@ -1,50 +1,29 @@
 # Board: Generic ESP32 Board (Generic)
 # Device: Meek Zigbee (adapted to the workings of Meek MT3)
 #
-# CHANGES vs. the previous Meek Zigbee version (taken over from Meek MT3):
-#   1. MQTT CA certificate lives in ONE place (the mqtt_ca_cert substitution),
-#      used by `mqtt: certificate_authority` and by apply_mqtt_settings.
-#   2. Melodies: "Play Selected Melody" uses one lookup table (same 16 tunes as the
-#      MT3) instead of 16 if-blocks. RTTTL Melody text behaves like the MT3 (a blank
-#      melody is stored as a single space, so Home Assistant never shows "unknown").
-#   3. LED Effect select: same effect list and the same effect-name mapping as the MT3.
-#      The "LED Strip" light stays exposed to Home Assistant (light.meek_zigbee_led_strip).
-#   4. Home Assistant exposure like the MT3: MQTT settings, Save and Reboot,
-#      Reset WiFi Settings and Reset Settings are hidden from Home Assistant
-#      (discovery: false) but still available in the web UI.
-#   5. Event-driven instead of polled: MQTT Status, Device ID, ESPHome Version,
-#      Firmware Build Date, WiFi Reset Status and the IP addresses are published at
-#      boot / on connect, not every few seconds. WiFi % follows WiFi dBm, and noisy
-#      sensors have delta filters.
-#   6. mqtt: idf_send_async and keepalive added (as on the MT3).
-#   7. IPv6 removed (enable_ipv6, the IPv6 text sensor and its update).
-#   8. New switch "Zigbee2MQTT": a heartbeat that sends ON every 3 s while connected
-#      to the broker mqtt.meek-io.com, otherwise it is OFF.
-#   Kept from the previous Zigbee version: UART/TCP bridge, Zigbee modes, status LEDs
-#   (red boot sequence, white when MQTT is connected), birth/will messages, 5 s MQTT
-#   start delay and the "park Zigbee until MQTT connects" logic.
-#
-# CHANGES in this version (serial link stability):
-#   9.  uart_tcp_client stall_timeout raised from 600s to 24h. A quiet Zigbee network
-#       (no serial traffic for 10 minutes) no longer makes the ESP32 close the socket.
-#   10. New global zigbee_started + new script zigbee_autostart. The saved Zigbee mode
-#       is started only ONCE per boot. MQTT (re)connects no longer press
-#       "Zigbee Connect", so they no longer call disconnect_() on a healthy link.
-#   11. zigbee_apply_mode_boot (30 s fallback) now calls zigbee_autostart.
-#   12. AP password fixed (a markdown link had been pasted into it).
-#   The manual "Zigbee Connect" button still forces a reconnect on purpose.
+# CHANGES in this version (native ESPHome uart_tcp instead of nebulous/esphome-uart-link):
+#   1. The external component (uart_tcp_client, uart_tcp_server, uart_bridge) is gone.
+#      The native `uart_tcp` component copies the E72 hardware UART to a TCP socket.
+#   2. Runtime Zigbee settings are kept ("Zigbee Server", "Zigbee Port", Client/Server mode
+#      switches, "Zigbee Connect"). The component is compiled with `role: server`, which
+#      also compiles the client link. At runtime the lambdas below call its public
+#      set_server() / set_host() / set_port() / set_reconnect_interval(), and
+#      on_shutdown() to close the current socket and listener. No private-member hacks.
+#   3. The old stall_timeout workaround is not needed: native `timeout` defaults to 0 (off).
+#   4. New entities: "Zigbee Link" (connected) and "Zigbee Link Disconnects".
+#   5. The two LED fade scripts are merged into one script (led_status_fade).
+#   6. AP password fixed (plain text, no markdown link).
+#   Everything else (MQTT, LEDs, buzzer, heartbeat, web UI) is unchanged.
 
 substitutions:
   # Default TCP server and port. Both can be changed at runtime from the web UI
   # ("Zigbee Server" / "Zigbee Port"); these are only the factory defaults.
   zigbee_host: zigbee.meek-io.com
   zigbee_port: "1883"
+  # Fallback listening port in Zigbee Server mode if "Zigbee Port" is invalid.
+  zigbee_server_port: "8888"
   # UART speed to the E72-2G4M20S1E (must match the coordinator firmware)
   zigbee_baud: "115200"
-  # Default listening port in Zigbee Server mode. In use at power-up until the saved
-  # mode is applied, and the fallback if "Zigbee Port" is invalid. At runtime the
-  # server listens on the port entered in "Zigbee Port".
-  zigbee_server_port: "8888"
   # MQTT CA certificate: used by `mqtt: certificate_authority` below and by the
   # apply_mqtt_settings script (via a C++ raw string literal).
   mqtt_ca_cert: |
@@ -89,10 +68,6 @@ external_components:
       type: local
       path: components
     components: [mqtt]
-  # UART-over-TCP components (uart_tcp_client, uart_tcp_server, uart_bridge)
-  - source:
-      type: git
-      url: https://github.com/nebulous/esphome-uart-link
 
 # NOTE: "api:" removed on purpose (Home Assistant uses MQTT only).
 # Side effect: "esphome logs" over WiFi no longer works; use the web UI log
@@ -107,7 +82,6 @@ wifi:
   password: !secret wifi_password
   on_connect:
     then:
-      - script.execute: apply_zigbee_settings
       - script.execute: zigbee_apply_mode_boot
       - script.execute: apply_mqtt_settings
       - component.update: ip_ipv4
@@ -124,11 +98,12 @@ esphome:
   on_boot:
     - priority: 700
       then:
-        # Park the Zigbee TCP client until MQTT connects (mqtt on_connect runs
-        # zigbee_autostart; zigbee_apply_mode_boot is the 30 s fallback).
-        # WiFi is not connected yet at this point, so nothing is lost by doing this.
+        # Park the Zigbee link until the saved mode is applied (MQTT on_connect runs
+        # zigbee_autostart; zigbee_apply_mode_boot is the 30 s fallback): not a
+        # server, not a client, and no reconnect attempts.
         - lambda: |-
-            id(zigbee_uart).set_reconnect_interval(UINT32_MAX);
+            id(zigbee_link).set_server(false);
+            id(zigbee_link).set_reconnect_interval(UINT32_MAX);
 
         # LEDs light up one by one in red (runs in parallel with the rest)
         - script.execute: led_boot_sequence
@@ -170,9 +145,6 @@ esp32:
     type: esp-idf
 
 logger:
-  logs:
-    # The idle client logs every dropped chunk at DEBUG while in Server mode
-    uart_tcp_client: INFO
 
 debug:
   update_interval: 30s
@@ -180,7 +152,8 @@ debug:
 preferences:
   flash_write_interval: 1min
 
-# Hardware UART to the E72-2G4M20S1E (ESP32 TX = GPIO32, ESP32 RX = GPIO33)
+# Hardware UART to the E72-2G4M20S1E (ESP32 TX = GPIO32, ESP32 RX = GPIO33).
+# Owned by uart_tcp below: nothing else may use this UART (no uart.write, no lambdas).
 uart:
   - id: zigbee_hw_uart
     tx_pin: GPIO32
@@ -188,37 +161,19 @@ uart:
     baud_rate: ${zigbee_baud}
     rx_buffer_size: 2048
 
-# Zigbee serial link: outbound TCP client that acts as a UART.
-# host/port below are the defaults; the web UI values override them at boot
-# (see the apply_zigbee_settings script).
-uart_tcp_client:
-  id: zigbee_uart
-  host: ${zigbee_host}
-  port: ${zigbee_port}
-  rx_buffer_size: 4096
-  reconnect_interval: 5s
-  # Zigbee links can be quiet for long periods, so silence must not force a reconnect.
-  # "0s" did not disable stall detection on the device (it reconnected after 20 ms),
-  # and 600s closed the socket after 10 quiet minutes. 24h effectively disables it.
-  stall_timeout: 9d
-
-# Zigbee serial link: TCP server that acts as a UART (Zigbee Server mode).
-# Only one of client / server is active at a time (see the Zigbee Client Mode /
-# Zigbee Server Mode switches and the zigbee_apply_mode script). The inactive
-# side is parked at runtime: the client stops reconnecting, and the server stops
-# listening. The port below is only the initial one; zigbee_apply_mode restarts
-# the listener on the port entered in "Zigbee Port".
-uart_tcp_server:
-  id: zigbee_server
-  port: ${zigbee_server_port}
-  # One Zigbee host at a time; a new connection replaces a stale one
-  max_clients: 1
-  client_mode: exclusive
-
-# Transparent byte bridge: E72 serial port <-> TCP client / TCP server
-uart_bridge:
-  uarts: [zigbee_hw_uart, zigbee_uart, zigbee_server]
-  buffer_size: 512
+# Native ESPHome UART <-> TCP bridge. Replaces uart_tcp_client, uart_tcp_server and
+# uart_bridge. It is declared as role: server on purpose: that compiles BOTH the
+# listener and the client link into the component, so the zigbee_apply_mode script
+# can switch between Client and Server at runtime with set_server(). The port below
+# is only the initial one; host and port are set at runtime from the web UI.
+# `timeout` is left at its default (0 = never close an idle link).
+uart_tcp:
+  - id: zigbee_link
+    uart_id: zigbee_hw_uart
+    role: server
+    port: ${zigbee_server_port}
+    reconnect_interval: 5s
+    # allowed_ips: [192.168.1.0/24]   # optional: restrict who may connect in Server mode
 
 time:
   - platform: sntp
@@ -262,15 +217,12 @@ mqtt:
   password: ""
   enable_on_boot: false
   reboot_timeout: 0s
-  # Home Assistant MQTT discovery. discovery / discovery_retain / discovery_prefix
-  # are the ESPHome defaults, set explicitly here so it is obvious they matter:
-  # retained discovery topics survive an HA restart and a broker restart.
-  # discovery_prefix MUST match the MQTT integration's prefix in Home Assistant.
+  # Home Assistant MQTT discovery. Retained discovery topics survive an HA restart
+  # and a broker restart. discovery_prefix MUST match the MQTT integration's prefix.
   discovery: true
   discovery_retain: true
   discovery_prefix: homeassistant
-  # The default ("legacy") unique ID is only "ESP" + type + name, which collides
-  # with other Meek devices in Home Assistant. "mac" puts this device's MAC in the ID.
+  # "mac" puts this device's MAC in the unique ID (avoids collisions with other Meek devices).
   discovery_unique_id_generator: mac
   # Availability: entities show "unavailable" in HA when the device is offline.
   birth_message:
@@ -286,12 +238,13 @@ mqtt:
   certificate_authority: ${mqtt_ca_cert}
   skip_cert_cn_check: false
   on_connect:
-    # MQTT Status is event-driven instead of polled every 5 s.
     - text_sensor.template.publish:
         id: mqtt_status_text
         state: "Connected"
     # Once connected to the broker, fade the status LEDs to white
-    - script.execute: led_mqtt_connected
+    - script.execute:
+        id: led_status_fade
+        connected: true
     # Starts the saved Zigbee mode only the FIRST time after boot.
     # Later MQTT reconnects do nothing to the serial link.
     - script.execute: zigbee_autostart
@@ -300,7 +253,9 @@ mqtt:
     - text_sensor.template.publish:
         id: mqtt_status_text
         state: "Disconnected"
-    - script.execute: led_mqtt_disconnected
+    - script.execute:
+        id: led_status_fade
+        connected: false
 
 globals:
   - id: buzzer_boot_lockout
@@ -450,106 +405,10 @@ script:
           id(wifi_reset_armed) = false;
       - component.update: wifi_reset_status_text
 
-  # Applies the user-set Zigbee TCP server and port once per boot.
-  # NOTE: assumes uart_tcp_client exposes set_host() / set_port().
-  - id: apply_zigbee_settings
-    mode: restart
-    then:
-      - lambda: |-
-          static bool applied = false;
-          if (applied) {
-            return;
-          }
-          applied = true;
-
-          static std::string host;
-          host = id(zigbee_host_text).state;
-          const std::string port_text = id(zigbee_port_text).state;
-
-          if (host.empty() || port_text.empty()) {
-            ESP_LOGE("zigbee_config", "Host or port is empty, keeping built-in defaults.");
-            return;
-          }
-
-          uint32_t port_value = 0;
-          for (char c : port_text) {
-            if (c < '0' || c > '9') {
-              ESP_LOGE("zigbee_config", "Port contains non-digit characters, keeping defaults.");
-              return;
-            }
-            port_value = (port_value * 10) + (c - '0');
-            if (port_value > 65535) {
-              ESP_LOGE("zigbee_config", "Port is outside the valid range, keeping defaults.");
-              return;
-            }
-          }
-
-          if (port_value < 1) {
-            ESP_LOGE("zigbee_config", "Port must be between 1 and 65535, keeping defaults.");
-            return;
-          }
-
-          id(zigbee_uart).set_host(host.c_str());
-          id(zigbee_uart).set_port(static_cast<uint16_t>(port_value));
-          ESP_LOGI("zigbee_config", "Zigbee TCP target set to %s:%u", host.c_str(), (unsigned) port_value);
-
-  # Applies the current Zigbee Server / Port values and forces a reconnect.
-  # Unlike apply_zigbee_settings, this runs every time it is called.
-  - id: zigbee_connect_now
-    mode: restart
-    then:
-      - lambda: |-
-          if (id(zigbee_mode) != "client") {
-            ESP_LOGW("zigbee_config", "Connect ignored: not in Client mode.");
-            return;
-          }
-
-          // Two buffers, alternated, so the pointer given to the component
-          // is never freed while it may still be in use.
-          static std::string bufs[2];
-          static uint8_t idx = 0;
-
-          const std::string host = id(zigbee_host_text).state;
-          const std::string port_text = id(zigbee_port_text).state;
-
-          if (host.empty() || port_text.empty()) {
-            ESP_LOGE("zigbee_config", "Connect aborted: host or port is empty.");
-            return;
-          }
-
-          uint32_t port_value = 0;
-          for (char c : port_text) {
-            if (c < '0' || c > '9') {
-              ESP_LOGE("zigbee_config", "Connect aborted: port contains non-digit characters.");
-              return;
-            }
-            port_value = (port_value * 10) + (c - '0');
-            if (port_value > 65535) {
-              ESP_LOGE("zigbee_config", "Connect aborted: port is outside the valid range.");
-              return;
-            }
-          }
-          if (port_value < 1) {
-            ESP_LOGE("zigbee_config", "Connect aborted: port must be between 1 and 65535.");
-            return;
-          }
-
-          idx ^= 1;
-          bufs[idx] = host;
-          id(zigbee_uart).set_host(bufs[idx].c_str());
-          id(zigbee_uart).set_port(static_cast<uint16_t>(port_value));
-          ESP_LOGI("zigbee_config", "Connecting to %s:%u", bufs[idx].c_str(), (unsigned) port_value);
-
-          // disconnect_() is protected in uart_tcp_client. A derived struct
-          // re-exposes it, so we can call it without editing the component.
-          struct ZigbeeAccess : esphome::uart_tcp_client::UARTTCPClientComponent {
-            using esphome::uart_tcp_client::UARTTCPClientComponent::disconnect_;
-          };
-          auto drop_connection = &ZigbeeAccess::disconnect_;
-          (id(zigbee_uart).*drop_connection)();
-
-  # Switches the Zigbee link between Client, Server and none.
-  # mode: "client" | "server" | "none". Only one side is ever active.
+  # Switches the Zigbee link between Client, Server and none, and (re)applies the
+  # current "Zigbee Server" / "Zigbee Port" values. Runs every time it is called, so
+  # in Client mode it drops and re-opens the TCP socket; in Server mode it restarts
+  # the listener. mode: "client" | "server" | "none". Only one side is ever active.
   - id: zigbee_apply_mode
     mode: restart
     parameters:
@@ -560,96 +419,67 @@ script:
           const bool want_client = (mode == "client");
           const bool want_server = (mode == "server");
 
-          // --- Client side ---
-          if (want_client) {
-            // Let the client (re)connect automatically again
-            id(zigbee_uart).set_reconnect_interval(5000);
-          } else {
-            // Never auto-reconnect, then drop the current socket / connect attempt.
-            // disconnect_() is protected, so a derived struct re-exposes it.
-            id(zigbee_uart).set_reconnect_interval(UINT32_MAX);
-            struct ZigbeeAccess : esphome::uart_tcp_client::UARTTCPClientComponent {
-              using esphome::uart_tcp_client::UARTTCPClientComponent::disconnect_;
-            };
-            auto drop_connection = &ZigbeeAccess::disconnect_;
-            (id(zigbee_uart).*drop_connection)();
+          // Parse "Zigbee Port"
+          const std::string port_text = id(zigbee_port_text).state;
+          uint32_t port_value = 0;
+          bool port_ok = !port_text.empty();
+          for (char c : port_text) {
+            if (c < '0' || c > '9') {
+              port_ok = false;
+              break;
+            }
+            port_value = (port_value * 10) + (c - '0');
+            if (port_value > 65535) {
+              port_ok = false;
+              break;
+            }
+          }
+          if (port_value < 1) {
+            port_ok = false;
           }
 
-          // --- Server side ---
-          // port_ and tcp_server_ are protected in uart_tcp_server, so a derived
-          // struct re-exposes them.
-          using esphome::uart_tcp_server::UARTTCPServerComponent;
-          struct ServerAccess : UARTTCPServerComponent {
-            using UARTTCPServerComponent::port_;
-            using UARTTCPServerComponent::tcp_server_;
-            using UARTTCPServerComponent::accept_client_;
-          };
-          UARTTCPServerComponent *srv = id(zigbee_server);
-          AsyncServer *&tcp = srv->*(&ServerAccess::tcp_server_);
-          uint16_t &listen_port = srv->*(&ServerAccess::port_);
+          // Close the current socket AND the listen socket (public, native).
+          // The component then opens whatever the settings below ask for.
+          id(zigbee_link).on_shutdown();
 
-          if (want_server) {
-            // Listening port = the value entered in "Zigbee Port"
-            const std::string port_text = id(zigbee_port_text).state;
-            uint32_t port_value = 0;
-            bool port_ok = !port_text.empty();
-            for (char c : port_text) {
-              if (c < '0' || c > '9') {
-                port_ok = false;
-                break;
-              }
-              port_value = (port_value * 10) + (c - '0');
-              if (port_value > 65535) {
-                port_ok = false;
-                break;
-              }
+          if (want_client) {
+            const std::string host = id(zigbee_host_text).state;
+            if (host.empty() || !port_ok) {
+              ESP_LOGE("zigbee_config", "Client not started: host or port is empty/invalid.");
+              id(zigbee_link).set_server(false);
+              id(zigbee_link).set_reconnect_interval(UINT32_MAX);
+            } else {
+              // set_host() keeps the pointer, so the string must outlive the call.
+              // Two buffers, alternated, so the previous one is never freed while in use.
+              static std::string bufs[2];
+              static uint8_t idx = 0;
+              idx ^= 1;
+              bufs[idx] = host;
+              id(zigbee_link).set_server(false);
+              id(zigbee_link).set_host(bufs[idx].c_str());
+              id(zigbee_link).set_port(static_cast<uint16_t>(port_value));
+              id(zigbee_link).set_reconnect_interval(5000);
+              ESP_LOGI("zigbee_config", "Zigbee client: connecting to %s:%u", bufs[idx].c_str(), (unsigned) port_value);
             }
-            if (port_value < 1) {
-              port_ok = false;
-            }
+          } else if (want_server) {
             if (!port_ok) {
               port_value = ${zigbee_server_port};
               ESP_LOGE("zigbee_config", "Invalid Zigbee Port, listening on default port %u", (unsigned) port_value);
             }
-
-            if (tcp == nullptr || listen_port != static_cast<uint16_t>(port_value)) {
-              // Different port: stop the old listener and create a new one. The old
-              // AsyncServer object is deliberately not deleted, because the TCP task
-              // may still hold a pointer to it.
-              if (tcp != nullptr) {
-                tcp->end();
-              }
-              listen_port = static_cast<uint16_t>(port_value);
-              tcp = new AsyncServer(listen_port);
-              static auto accept = &ServerAccess::accept_client_;
-              tcp->onClient(
-                  [](void *arg, AsyncClient *client) {
-                    (static_cast<UARTTCPServerComponent *>(arg)->*accept)(client);
-                  },
-                  srv);
-            }
-            tcp->begin();  // does nothing if it is already listening
-            srv->set_idle_timeout(0);
-            ESP_LOGI("zigbee_config", "Zigbee server listening on port %u", (unsigned) listen_port);
+            id(zigbee_link).set_port(static_cast<uint16_t>(port_value));
+            id(zigbee_link).set_server(true);
+            id(zigbee_link).set_reconnect_interval(5000);
+            ESP_LOGI("zigbee_config", "Zigbee server: listening on port %u", (unsigned) port_value);
           } else {
-            // Stop listening, and an idle timeout of 1 ms makes the server close
-            // any client that is still connected.
-            if (tcp != nullptr) {
-              tcp->end();
-            }
-            srv->set_idle_timeout(1);
+            // Neither client nor server: no listener, and no reconnect attempts.
+            id(zigbee_link).set_server(false);
+            id(zigbee_link).set_reconnect_interval(UINT32_MAX);
           }
 
           // Keep both switches consistent (publish_state does not trigger their actions)
           id(zigbee_client_mode_switch).publish_state(want_client);
           id(zigbee_server_mode_switch).publish_state(want_server);
           ESP_LOGI("zigbee_config", "Zigbee mode: %s", mode.c_str());
-      - if:
-          condition:
-            lambda: 'return id(zigbee_mode) == "client";'
-          then:
-            # Applies the Zigbee Server / Port values and connects
-            - script.execute: zigbee_connect_now
 
   # Starts the saved Zigbee mode exactly once per boot.
   # Called by MQTT on_connect and by the 30 s fallback below, whichever comes first.
@@ -671,10 +501,8 @@ script:
                 mode: !lambda 'return id(zigbee_mode);'
 
   # Fallback start of the saved Zigbee mode (after WiFi is up).
-  # Normally the Zigbee link is started by the MQTT on_connect trigger via
-  # zigbee_autostart. If MQTT is still not connected 30 s after WiFi came up
-  # (broker down, wrong settings), zigbee_autostart is called here, so Zigbee never
-  # depends on MQTT. If it has already run, this does nothing.
+  # If MQTT is still not connected 30 s after WiFi came up (broker down, wrong
+  # settings), zigbee_autostart is called here, so Zigbee never depends on MQTT.
   - id: zigbee_apply_mode_boot
     mode: restart
     then:
@@ -728,13 +556,16 @@ script:
       - lambda: |-
           id(led_boot_done) = true;
 
-  # MQTT connected. All 4 LEDs fade from red to white at 25% over 2 s.
+  # Status LED fade, replaces led_mqtt_connected + led_mqtt_disconnected.
+  #   connected = true : all 4 LEDs fade red -> white at 25% over 2 s
+  #   connected = false: all 4 LEDs fade back to red at 25% over 1 s
+  # mode: restart means a new call cancels a fade that is still running.
   # Waits for the boot sequence to finish, and is skipped while an effect runs.
-  - id: led_mqtt_connected
+  - id: led_status_fade
     mode: restart
+    parameters:
+      connected: bool
     then:
-      # A pending "disconnected" fade must not overwrite the white
-      - script.stop: led_mqtt_disconnected
       - wait_until:
           condition:
             lambda: 'return id(led_boot_done);'
@@ -746,75 +577,31 @@ script:
             - light.turn_on:
                 id: led1_status
                 red: 100%
-                green: 100%
-                blue: 100%
+                green: !lambda 'return connected ? 1.0f : 0.0f;'
+                blue: !lambda 'return connected ? 1.0f : 0.0f;'
                 brightness: 25%
-                transition_length: 2s
+                transition_length: !lambda 'return connected ? 2000u : 1000u;'
             - light.turn_on:
                 id: led2_status
                 red: 100%
-                green: 100%
-                blue: 100%
+                green: !lambda 'return connected ? 1.0f : 0.0f;'
+                blue: !lambda 'return connected ? 1.0f : 0.0f;'
                 brightness: 25%
-                transition_length: 2s
+                transition_length: !lambda 'return connected ? 2000u : 1000u;'
             - light.turn_on:
                 id: led3_status
                 red: 100%
-                green: 100%
-                blue: 100%
+                green: !lambda 'return connected ? 1.0f : 0.0f;'
+                blue: !lambda 'return connected ? 1.0f : 0.0f;'
                 brightness: 25%
-                transition_length: 2s
+                transition_length: !lambda 'return connected ? 2000u : 1000u;'
             - light.turn_on:
                 id: led4_status
                 red: 100%
-                green: 100%
-                blue: 100%
+                green: !lambda 'return connected ? 1.0f : 0.0f;'
+                blue: !lambda 'return connected ? 1.0f : 0.0f;'
                 brightness: 25%
-                transition_length: 2s
-
-  # MQTT connection lost. All 4 LEDs fade back to red at 25% over 1 s (same red as
-  # the boot sequence). Skipped while an effect runs on the LED Strip.
-  - id: led_mqtt_disconnected
-    mode: restart
-    then:
-      # Cancel a running "connected" fade to white
-      - script.stop: led_mqtt_connected
-      - wait_until:
-          condition:
-            lambda: 'return id(led_boot_done);'
-          timeout: 10s
-      - if:
-          condition:
-            light.is_off: led_strip
-          then:
-            - light.turn_on:
-                id: led1_status
-                red: 100%
-                green: 0%
-                blue: 0%
-                brightness: 25%
-                transition_length: 1s
-            - light.turn_on:
-                id: led2_status
-                red: 100%
-                green: 0%
-                blue: 0%
-                brightness: 25%
-                transition_length: 1s
-            - light.turn_on:
-                id: led3_status
-                red: 100%
-                green: 0%
-                blue: 0%
-                brightness: 25%
-                transition_length: 1s
-            - light.turn_on:
-                id: led4_status
-                red: 100%
-                green: 0%
-                blue: 0%
-                brightness: 25%
-                transition_length: 1s
+                transition_length: !lambda 'return connected ? 2000u : 1000u;'
 
 text:
   - platform: template
@@ -1014,8 +801,8 @@ button:
             - script.execute: wifi_reset_arm_timer
 
   # Applies the Zigbee settings for the active mode (see zigbee_apply_mode).
-  # This is a deliberate manual action: in Client mode it DOES drop and re-open
-  # the TCP socket. It is no longer triggered automatically by MQTT reconnects.
+  # A deliberate manual action: in Client mode it DOES drop and re-open the TCP
+  # socket, in Server mode it restarts the listener. MQTT reconnects never do this.
   - platform: template
     name: "Zigbee Connect"
     id: zigbee_connect_button
@@ -1025,8 +812,6 @@ button:
       sorting_group_id: zigbee_details_group
       sorting_weight: 25
     on_press:
-      # Client mode: applies Zigbee Server / Port and reconnects.
-      # Server mode: restarts the listener on the Zigbee Port.
       - script.execute:
           id: zigbee_apply_mode
           mode: !lambda 'return id(zigbee_mode);'
@@ -1178,7 +963,7 @@ button:
           value: "${zigbee_port}"
       - text.set:
           id: rtttl_melody_text
-          value: ""
+          value: " "
       - number.set:
           id: buzzer_pwm_frequency
           value: 4000
@@ -1205,6 +990,20 @@ button:
       - lambda: |-
           ESP_LOGI("reset_settings", "Rebooting to apply factory defaults...");
           esp_restart();
+
+binary_sensor:
+  # True while the TCP connection to the Zigbee host is established
+  - platform: uart_tcp
+    uart_tcp_id: zigbee_link
+    connected:
+      name: "Zigbee Link"
+      id: zigbee_link_connected
+      device_class: connectivity
+      entity_category: ""
+      icon: mdi:zigbee
+      web_server:
+        sorting_group_id: zigbee_details_group
+        sorting_weight: 1
 
 text_sensor:
   - platform: template
@@ -1344,6 +1143,17 @@ text_sensor:
       return {std::string(buf)};
 
 sensor:
+  # Counts how often an open Zigbee TCP connection has closed since boot
+  - platform: uart_tcp
+    uart_tcp_id: zigbee_link
+    disconnects:
+      name: "Zigbee Link Disconnects"
+      entity_category: ""
+      icon: mdi:lan-disconnect
+      web_server:
+        sorting_group_id: zigbee_details_group
+        sorting_weight: 2
+
   - platform: wifi_signal
     name: "WiFi Signal (dBm)"
     id: wifi_dbm
@@ -1644,8 +1454,7 @@ select:
       sorting_weight: 80
 
   # NOTE: the option names must match the effect names of the "LED Strip" light.
-  # "Off" switches the strip off and brings the status LEDs back
-  # (the MT3 maps "Off" to the "None" effect instead, because it has no status LEDs).
+  # "Off" switches the strip off and brings the status LEDs back.
   # Not restored at boot, so the strip always starts in status-LED mode.
   - platform: template
     name: "LED Effect"
@@ -1680,13 +1489,9 @@ select:
                 id: led_strip
                 transition_length: 0s
             - delay: 100ms
-            - if:
-                condition:
-                  mqtt.connected:
-                then:
-                  - script.execute: led_mqtt_connected
-                else:
-                  - script.execute: led_mqtt_disconnected
+            - script.execute:
+                id: led_status_fade
+                connected: !lambda 'return id(mqtt_client).is_connected();'
           else:
             - light.turn_on:
                 id: led_strip
@@ -1696,7 +1501,7 @@ select:
 switch:
   # Zigbee link mode. Only one of these two can be on; turning one on turns the
   # other off. Both off = Zigbee link closed. The state is restored from the
-  # zigbee_mode global after WiFi connects, hence restore_mode: DISABLED.
+  # zigbee_mode global at start-up, hence restore_mode: DISABLED.
   - platform: template
     id: zigbee_client_mode_switch
     name: "Zigbee Client Mode"
@@ -1706,7 +1511,7 @@ switch:
     restore_mode: DISABLED
     web_server:
       sorting_group_id: zigbee_details_group
-      sorting_weight: 1
+      sorting_weight: 4
     turn_on_action:
       - script.execute:
           id: zigbee_apply_mode
@@ -1725,7 +1530,7 @@ switch:
     restore_mode: DISABLED
     web_server:
       sorting_group_id: zigbee_details_group
-      sorting_weight: 2
+      sorting_weight: 5
     turn_on_action:
       - script.execute:
           id: zigbee_apply_mode
