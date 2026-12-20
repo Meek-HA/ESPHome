@@ -20,7 +20,7 @@
 #      "Play PWM Tone" and the effect selected in "LED Effect" runs until it goes OFF.
 #   8. "LED Effect" default (initial option) is now "Rainbow".
 #   9. LED Strip brightness: 30% on the first boot of the firmware only; afterwards
-#      the last user-set brightness is restored (global led_strip_brightness).
+#      the last user-set brightness is restored (global led_strip_level, see 11).
 #  10. Authorization: uart_tcp sends "<handshake>:<DEVICE_ID>" as the first line of every
 #      client connection (secret zigbee_keyword + the last 4 MAC characters, the same
 #      value as the "Device ID" sensor). zigbee-relay.py on the server accepts the
@@ -29,6 +29,14 @@
 #      Needs the patched local component, created once (and after every ESPHome update) with
 #          python3 patch_uart_tcp.py /config/components
 #      and in secrets.yaml:  zigbee_keyword: "<same value as ZIGBEE_KEYWORD of the relay>"
+#  11. LED: only ONE effect control is left, the "Effect" dropdown of the LED Strip itself (the
+#      separate "LED Effect" select is gone; delete its old entity in Home Assistant).
+#      "Zigbee Permit Join" runs the effect that was last picked in that dropdown (remembered
+#      after a reboot, global led_effect_name), "Color Wipe" until another one is picked.
+#      Initial brightness is 100 (of 255). Color Wipe and Rainbow now span all 4 LEDs.
+#      Switching the strip off with its own toggle (web UI / Home Assistant) turns it fully
+#      off. The status LEDs (red/white by MQTT) come back at the end of Permit Join, and on
+#      the next MQTT connect/disconnect or reboot, as before.
 
 substitutions:
   # Default TCP server and port. Both can be changed at runtime from the web UI
@@ -146,7 +154,7 @@ esphome:
             // Strip starts off, with the saved brightness (30% on first boot)
             auto call = id(led_strip).make_call();
             call.set_state(false);
-            call.set_brightness(id(led_strip_brightness));
+            call.set_brightness(id(led_strip_level));
             call.set_transition_length(0);
             call.set_save(false);
             call.perform();
@@ -321,12 +329,21 @@ globals:
     restore_value: true
     initial_value: '""'
 
-  # LED Strip brightness. 0.3 (30%) is used only when nothing has been saved yet
-  # (first boot of the firmware); afterwards the last user-set value is restored.
-  - id: led_strip_brightness
+  # LED Strip brightness. 0.392157 (= 100 of 255) is used only when nothing has been saved
+  # yet (first boot of the firmware); afterwards the last user-set value is restored.
+  # The id is new on purpose (it was led_strip_brightness): an older saved value is ignored
+  # once, so the strip starts at 100 after flashing this version.
+  - id: led_strip_level
     type: float
     restore_value: true
-    initial_value: "0.3"
+    initial_value: "0.392157"
+
+  # Effect that "Zigbee Permit Join" runs: the effect last picked in the LED Strip's own
+  # "Effect" dropdown. "Color Wipe" until another one is picked.
+  - id: led_effect_name
+    type: std::string
+    restore_value: true
+    initial_value: '"Color Wipe"'
 
 script:
   - id: apply_mqtt_settings
@@ -1059,27 +1076,19 @@ binary_sensor:
     on_press:
       # One PWM tone when permit join starts
       - script.execute: play_manual_buzzer_tone
-      # Run the effect selected in "LED Effect" (nothing if it is "Off")
-      - if:
-          condition:
-            lambda: 'return std::string(id(led_effect_select).current_option()) != "Off";'
-          then:
-            - light.turn_on:
-                id: led_strip
-                effect: !lambda 'return std::string(id(led_effect_select).current_option());'
+      # Run the LED effect last picked in the LED Strip's "Effect" dropdown (Color Wipe by default)
+      - light.turn_on:
+          id: led_strip
+          effect: !lambda 'return id(led_effect_name);'
     on_release:
       # Permit join ended: strip off, status LEDs back (red/white by MQTT state)
-      - if:
-          condition:
-            lambda: 'return std::string(id(led_effect_select).current_option()) != "Off";'
-          then:
-            - light.turn_off:
-                id: led_strip
-                transition_length: 0s
-            - delay: 100ms
-            - script.execute:
-                id: led_status_fade
-                connected: !lambda 'return id(mqtt_client).is_connected();'
+      - light.turn_off:
+          id: led_strip
+          transition_length: 0s
+      - delay: 100ms
+      - script.execute:
+          id: led_status_fade
+          connected: !lambda 'return id(mqtt_client).is_connected();'
 
 text_sensor:
   - platform: template
@@ -1295,13 +1304,19 @@ light:
     restore_mode: ALWAYS_OFF
     on_state:
       - lambda: |-
-          // Remember the user's brightness. Skipped while an effect is running,
-          // because effects (Pulse, Strobe, ...) change the brightness themselves.
-          if (id(led_strip).remote_values.is_on() &&
-              id(led_strip).get_effect_name() == "None") {
-            const float b = id(led_strip).remote_values.get_brightness();
-            if (b > 0.01f && b != id(led_strip_brightness)) {
-              id(led_strip_brightness) = b;
+          // While the strip is on, remember
+          //  - the user's brightness, only without an effect, because effects (Pulse,
+          //    Strobe, ...) change the brightness themselves, and
+          //  - the picked effect, which "Zigbee Permit Join" runs.
+          if (id(led_strip).remote_values.is_on()) {
+            const std::string effect = id(led_strip).get_effect_name();
+            if (effect == "None") {
+              const float b = id(led_strip).remote_values.get_brightness();
+              if (b > 0.01f && b != id(led_strip_level)) {
+                id(led_strip_level) = b;
+              }
+            } else if (effect != id(led_effect_name)) {
+              id(led_effect_name) = effect;
             }
           }
     web_server:
@@ -1332,7 +1347,7 @@ light:
       - addressable_rainbow:
           name: "Rainbow"
           speed: 10
-          width: 4
+          width: 4   # one full rainbow over the 4 LEDs
       - addressable_color_wipe:
           name: "Color Wipe"
           colors:
@@ -1348,7 +1363,7 @@ light:
               green: 0%
               blue: 100%
               num_leds: 1
-            - red: 100%
+            - red: 100%     # 4th colour (yellow): the pattern is as long as the strip, 4 LEDs
               green: 100%
               blue: 0%
               num_leds: 1
@@ -1543,52 +1558,6 @@ select:
     web_server:
       sorting_group_id: speaker_group
       sorting_weight: 80
-
-  # NOTE: the option names must match the effect names of the "LED Strip" light.
-  # "Off" switches the strip off and brings the status LEDs back.
-  # Not restored at boot, so the strip always starts in status-LED mode.
-  # Default is "Rainbow": it runs only while "Zigbee Permit Join" is ON (or when
-  # selected manually).
-  - platform: template
-    name: "LED Effect"
-    id: led_effect_select
-    entity_category: ""
-    icon: mdi:flash-outline
-    optimistic: true
-    restore_value: false
-    initial_option: "Rainbow"
-    options:
-      - "Off"
-      - "Pulse"
-      - "Strobe"
-      - "Flicker"
-      - "Scan"
-      - "Rainbow"
-      - "Color Wipe"
-      - "Twinkle"
-      - "Random Twinkle"
-      - "Fireworks"
-    web_server:
-      sorting_group_id: sensors_control_group
-      sorting_weight: 7
-    set_action:
-      - if:
-          condition:
-            lambda: 'return x == "Off";'
-          then:
-            # Effect off: switch the strip off, then bring the status LEDs back
-            # (red when MQTT is down, white when it is connected)
-            - light.turn_off:
-                id: led_strip
-                transition_length: 0s
-            - delay: 100ms
-            - script.execute:
-                id: led_status_fade
-                connected: !lambda 'return id(mqtt_client).is_connected();'
-          else:
-            - light.turn_on:
-                id: led_strip
-                effect: !lambda 'return x;'
 
 switch:
   # Zigbee link mode. Only one of these two can be on; turning one on turns the
