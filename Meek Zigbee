@@ -21,6 +21,14 @@
 #   8. "LED Effect" default (initial option) is now "Rainbow".
 #   9. LED Strip brightness: 30% on the first boot of the firmware only; afterwards
 #      the last user-set brightness is restored (global led_strip_brightness).
+#  10. Authorization: uart_tcp sends "<handshake>:<DEVICE_ID>" as the first line of every
+#      client connection (secret zigbee_keyword + the last 4 MAC characters, the same
+#      value as the "Device ID" sensor). zigbee-relay.py on the server accepts the
+#      connection only if the keyword is correct and the ID matches the Device ID that
+#      this device published on Mosquitto.
+#      Needs the patched local component, created once (and after every ESPHome update) with
+#          python3 patch_uart_tcp.py /config/components
+#      and in secrets.yaml:  zigbee_keyword: "<same value as ZIGBEE_KEYWORD of the relay>"
 
 substitutions:
   # Default TCP server and port. Both can be changed at runtime from the web UI
@@ -69,12 +77,14 @@ substitutions:
     -----END CERTIFICATE-----
 
 external_components:
-  # Patched MQTT component from /config/components/mqtt
-  # (an empty CA certificate forces plain TCP instead of TLS)
+  # Local components from /config/components:
+  #   mqtt     - patched MQTT component (an empty CA certificate forces plain TCP instead of TLS)
+  #   uart_tcp - copy of the native component with the extra `handshake:` option
+  #              (created by patch_uart_tcp.py, see header comment 10)
   - source:
       type: local
       path: components
-    components: [mqtt]
+    components: [mqtt, uart_tcp]
 
 # NOTE: "api:" removed on purpose (Home Assistant uses MQTT only).
 # Side effect: "esphome logs" over WiFi no longer works; use the web UI log
@@ -187,6 +197,10 @@ uart_tcp:
     uart_id: zigbee_hw_uart
     role: server
     port: ${zigbee_server_port}
+    # AUTHORIZATION (client mode only): the first bytes of every connection are
+    # "<keyword>:<DEVICE_ID>\n", DEVICE_ID = last 4 MAC characters in capitals (same as the
+    # "Device ID" sensor). zigbee-relay.py checks both. secrets.yaml: zigbee_keyword
+    handshake: !secret zigbee_keyword
     reconnect_interval: 5s
     # allowed_ips: [192.168.1.0/24]   # optional: restrict who may connect in Server mode
 
@@ -1318,7 +1332,7 @@ light:
       - addressable_rainbow:
           name: "Rainbow"
           speed: 10
-          width: 3
+          width: 4
       - addressable_color_wipe:
           name: "Color Wipe"
           colors:
@@ -1333,6 +1347,10 @@ light:
             - red: 0%
               green: 0%
               blue: 100%
+              num_leds: 1
+            - red: 100%
+              green: 100%
+              blue: 0%
               num_leds: 1
           add_led_interval: 200ms
           reverse: false
